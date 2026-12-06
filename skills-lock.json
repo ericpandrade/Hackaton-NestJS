@@ -1,0 +1,24 @@
+{
+  "version": 2,
+  "skills": {
+    "architect": {
+      "commit": "43b69e44c9ca905fe3a3418ccdf4102255e20d40",
+      "computedHash": "1daa4e312fd487288aad638031e3a7ca9508adfa15f5cb38f38de2914e4f04fb",
+      "skillPath": "skills/architect/SKILL.md",
+      "source": "jsmastery-pro/skills",
+      "sourceType": "github"
+    },
+    "better-auth-best-practices": {
+      "source": "better-auth/skills",
+      "sourceType": "github",
+      "skillPath": "better-auth/best-practices/SKILL.md",
+      "computedHash": "f35281e7a0c07b3fd3c4e96c7833dafb294a3a8662cb68a8544f4225008d6568"
+    },
+    "create-auth": {
+      "source": "better-auth/skills",
+      "sourceType": "github",
+      "skillPath": "better-auth/create-auth/SKILL.md",
+      "computedHash": "d101953fda9452eb4e59d4eb50aa829c1961cdd7d0587d26a2b1871abe885e07"
+    }
+  }
+}
