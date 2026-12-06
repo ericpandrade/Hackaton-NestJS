@@ -6,8 +6,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { QueryFailedError, Repository } from 'typeorm';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
+import { DataSource, QueryFailedError, Repository } from 'typeorm';
 import { HackatonParticipant } from './hackaton-participant.entity.js';
 import { Hackaton } from './hackaton.entity.js';
 import type { CreateHackatonDto, UpdateHackatonDto } from './hackaton.schema.js';
@@ -41,6 +41,7 @@ export class HackatonService {
     @InjectRepository(Hackaton) private readonly hackatons: Repository<Hackaton>,
     @InjectRepository(HackatonParticipant)
     private readonly participants: Repository<HackatonParticipant>,
+    @InjectDataSource() private readonly dataSource: DataSource,
     @Inject(CACHE_MANAGER) private readonly cache: Cache,
   ) {}
 
@@ -84,17 +85,35 @@ export class HackatonService {
     await this.invalidate(id);
   }
 
-  /** Records that a user joined an active hackaton. A user can join a hackaton only once. */
+  /**
+   * Records that a user joined an active hackaton, atomically. A user can join a hackaton
+   * only once.
+   *
+   * The check ("exists and is active") and the insert run in ONE transaction, with the
+   * hackaton row locked in between (SELECT ... FOR SHARE):
+   * - an admin who deactivates or deletes the hackaton at the same time has to wait until
+   *   this transaction ends, so a participant is never added to a hackaton that was closed
+   *   a moment before;
+   * - several joins on the same hackaton do not block each other (FOR SHARE is shared);
+   * - if anything fails, the transaction rolls back and nothing is saved.
+   * It reads the database, never the cache, for the same reason.
+   */
   async join(hackatonId: string, userId: string): Promise<HackatonParticipant> {
-    // Reads the database, not the cache: a hackaton deactivated a moment ago must not accept joins.
-    const hackaton = await this.getOrFail(hackatonId);
-    if (!hackaton.isActive) throw new BadRequestException('This hackaton is not active');
-
     try {
-      return await this.participants.save(this.participants.create({ hackatonId, userId }));
+      return await this.dataSource.transaction(async (manager) => {
+        const hackaton = await manager.findOne(Hackaton, {
+          where: { id: hackatonId },
+          lock: { mode: 'pessimistic_read' },
+        });
+        if (!hackaton) throw new NotFoundException(`Hackaton ${hackatonId} not found`);
+        if (!hackaton.isActive) throw new BadRequestException('This hackaton is not active');
+
+        return manager.save(manager.create(HackatonParticipant, { hackatonId, userId }));
+      });
     } catch (error) {
       // The unique (hackatonId, userId) constraint is the source of truth, so a double
-      // click or two parallel requests still end up with one row and a clean 409.
+      // click or two parallel requests still end up with one row and a clean 409. Postgres
+      // aborts the transaction on that error, so nothing was saved either way.
       if (isUniqueViolation(error)) {
         throw new ConflictException('You already joined this hackaton');
       }

@@ -18,3 +18,16 @@ describe('auth user role', () => {
     expect(role?.input).toBe(false);
   });
 });
+
+describe('auth security options', () => {
+  it('keeps the CSRF origin check on in every environment, tests included', () => {
+    // Left unset, Better Auth turns this check off when NODE_ENV=test.
+    expect(auth.options.advanced?.disableOriginCheck).toBe(false);
+  });
+
+  it('trusts only the origins from CORS_ALLOWED_ORIGIN (a list, never a wildcard)', () => {
+    const origins = auth.options.trustedOrigins;
+    expect(Array.isArray(origins)).toBe(true);
+    expect(origins).not.toContain('*');
+  });
+});

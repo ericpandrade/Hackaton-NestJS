@@ -1,7 +1,7 @@
 import type { Cache } from '@nestjs/cache-manager';
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { createCache } from 'cache-manager';
-import { QueryFailedError, type Repository } from 'typeorm';
+import { type DataSource, QueryFailedError, type Repository } from 'typeorm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HackatonParticipant } from './hackaton-participant.entity.js';
 import type { Hackaton } from './hackaton.entity.js';
@@ -36,21 +36,33 @@ describe('HackatonService', () => {
     delete: vi.fn(),
   };
   const participants = { create: vi.fn(), save: vi.fn(), find: vi.fn() };
+  // The EntityManager that join() receives inside its transaction.
+  const manager = { findOne: vi.fn(), create: vi.fn(), save: vi.fn() };
+  const dataSource = { transaction: vi.fn() };
   let cache: Cache;
   let service: HackatonService;
 
   beforeEach(() => {
-    for (const mock of [...Object.values(hackatons), ...Object.values(participants)]) {
-      mock.mockReset();
-    }
+    const mocks = [
+      ...Object.values(hackatons),
+      ...Object.values(participants),
+      ...Object.values(manager),
+      dataSource.transaction,
+    ];
+    for (const mock of mocks) mock.mockReset();
     // create() just builds the entity from the plain object, like the real repository.
     hackatons.create.mockImplementation((data: object) => data);
     participants.create.mockImplementation((data: object) => data);
+    manager.create.mockImplementation((_entity: unknown, data: object) => data);
+    // transaction(work) runs `work` with the manager and returns its result. Like a real
+    // transaction, an error thrown by `work` propagates (and would roll back).
+    dataSource.transaction.mockImplementation((work: (m: typeof manager) => unknown) => work(manager));
     // A real in-memory cache (what the app uses), fresh for every test.
     cache = createCache() as Cache;
     service = new HackatonService(
       hackatons as unknown as Repository<Hackaton>,
       participants as unknown as Repository<HackatonParticipant>,
+      dataSource as unknown as DataSource,
       cache,
     );
   });
@@ -123,15 +135,40 @@ describe('HackatonService', () => {
     const participant = { id: 'p1', hackatonId: 'h1', userId: 'u1', joinedAt: new Date() };
 
     it('returns the participation record, with its joinedAt', async () => {
-      hackatons.findOneBy.mockResolvedValue(hackaton);
-      participants.save.mockResolvedValue(participant);
+      manager.findOne.mockResolvedValue(hackaton);
+      manager.save.mockResolvedValue(participant);
       await expect(service.join('h1', 'u1')).resolves.toEqual(participant);
-      expect(participants.create).toHaveBeenCalledWith({ hackatonId: 'h1', userId: 'u1' });
+      expect(manager.create).toHaveBeenCalledWith(expect.anything(), {
+        hackatonId: 'h1',
+        userId: 'u1',
+      });
+    });
+
+    it('checks and inserts inside a single transaction', async () => {
+      manager.findOne.mockResolvedValue(hackaton);
+      manager.save.mockResolvedValue(participant);
+      await service.join('h1', 'u1');
+      expect(dataSource.transaction).toHaveBeenCalledOnce();
+      // Both steps used the transaction's manager, not the plain repositories.
+      expect(manager.findOne).toHaveBeenCalledOnce();
+      expect(manager.save).toHaveBeenCalledOnce();
+      expect(participants.save).not.toHaveBeenCalled();
+      expect(hackatons.findOneBy).not.toHaveBeenCalled();
+    });
+
+    it('locks the hackaton row (FOR SHARE) so it cannot be closed mid-join', async () => {
+      manager.findOne.mockResolvedValue(hackaton);
+      manager.save.mockResolvedValue(participant);
+      await service.join('h1', 'u1');
+      expect(manager.findOne).toHaveBeenCalledWith(expect.anything(), {
+        where: { id: 'h1' },
+        lock: { mode: 'pessimistic_read' },
+      });
     });
 
     it('throws ConflictException when the user already joined', async () => {
-      hackatons.findOneBy.mockResolvedValue(hackaton);
-      participants.save.mockRejectedValue(uniqueViolation);
+      manager.findOne.mockResolvedValue(hackaton);
+      manager.save.mockRejectedValue(uniqueViolation);
       await expect(service.join('h1', 'u1')).rejects.toBeInstanceOf(ConflictException);
     });
 
@@ -141,21 +178,21 @@ describe('HackatonService', () => {
         [],
         Object.assign(new Error('connection lost'), { code: '08006' }),
       );
-      hackatons.findOneBy.mockResolvedValue(hackaton);
-      participants.save.mockRejectedValue(failure);
+      manager.findOne.mockResolvedValue(hackaton);
+      manager.save.mockRejectedValue(failure);
       await expect(service.join('h1', 'u1')).rejects.toBe(failure);
     });
 
     it('throws NotFoundException when the hackaton does not exist', async () => {
-      hackatons.findOneBy.mockResolvedValue(null);
+      manager.findOne.mockResolvedValue(null);
       await expect(service.join('missing', 'u1')).rejects.toBeInstanceOf(NotFoundException);
-      expect(participants.save).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
     });
 
     it('throws BadRequestException when the hackaton is not active', async () => {
-      hackatons.findOneBy.mockResolvedValue({ ...hackaton, isActive: false });
+      manager.findOne.mockResolvedValue({ ...hackaton, isActive: false });
       await expect(service.join('h1', 'u1')).rejects.toBeInstanceOf(BadRequestException);
-      expect(participants.save).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
     });
   });
 
@@ -230,9 +267,9 @@ describe('HackatonService', () => {
       hackatons.findOneBy.mockResolvedValue(hackaton);
       await service.findOne('h1'); // now cached as active
 
-      hackatons.findOneBy.mockResolvedValue({ ...hackaton, isActive: false });
+      manager.findOne.mockResolvedValue({ ...hackaton, isActive: false });
       await expect(service.join('h1', 'u1')).rejects.toBeInstanceOf(BadRequestException);
-      expect(participants.save).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
     });
 
     it('update validates dates against the database, not a stale cached copy', async () => {

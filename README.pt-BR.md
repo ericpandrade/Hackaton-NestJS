@@ -14,13 +14,14 @@ O domínio é simples. **Administradores** criam hackatons. **Participantes** se
 1. [O que este projeto demonstra](#o-que-este-projeto-demonstra)
 2. [Stack](#stack)
 3. [Arquitetura](#arquitetura)
-4. [API](#api)
-5. [Segurança](#segurança)
-6. [Como rodar](#como-rodar)
-7. [Testes](#testes)
-8. [Como o LLM foi usado](#como-o-llm-foi-usado)
-9. [Limitações e próximos passos](#limitações-e-próximos-passos)
-10. [Problemas comuns](#problemas-comuns)
+4. [ACID e transações](#acid-e-transações)
+5. [API](#api)
+6. [Segurança](#segurança)
+7. [Como rodar](#como-rodar)
+8. [Testes](#testes)
+9. [Como o LLM foi usado](#como-o-llm-foi-usado)
+10. [Limitações e próximos passos](#limitações-e-próximos-passos)
+11. [Problemas comuns](#problemas-comuns)
 
 ---
 
@@ -34,7 +35,8 @@ O domínio é simples. **Administradores** criam hackatons. **Participantes** se
 | Autorização por papel (RBAC) | `@Roles(['ADMIN'])`, `@AllowAnonymous()`, guard global do pacote |
 | Guards globais | `AuthGuard` (sessão e papel) e `ArcjetGuard` (WAF e rate limit) |
 | Validação na borda com schemas | Zod 4 + `StandardSchemaValidationPipe` (sem classes nem decorators de DTO) |
-| Decorator e interceptor customizados | `@ResponseMessage()` e `ResponseInterceptor` (envelope `{ statusCode, message, data }`) |
+| Decorator, interceptor e exception filter customizados | `@ResponseMessage()`, `ResponseInterceptor` e `AllExceptionsFilter`: um único envelope `{ statusCode, message, data }` para sucessos **e** erros |
+| Transações e lock de linha (ACID) | O `join` roda em uma transação com `SELECT … FOR SHARE`; veja [ACID e transações](#acid-e-transações) |
 | ORM com entidades e relações | TypeORM: `User`, `Hackaton`, `HackatonParticipant` |
 | Migrations versionadas em SQL | `node-pg-migrate`, com `synchronize: false` no TypeORM |
 | Integridade no banco | `UNIQUE`, `CHECK`, FKs com `CASCADE` e `RESTRICT`, enum nativo do Postgres |
@@ -42,6 +44,7 @@ O domínio é simples. **Administradores** criam hackatons. **Participantes** se
 | CORS e proteção CSRF | `CORS_ALLOWED_ORIGIN` alimenta o CORS e o `trustedOrigins` do Better Auth |
 | Configuração por ambiente | `@nestjs/config`, `.env.example`, falha rápida em valor inválido |
 | Testes unitários | Vitest, ao lado do código, com mocks e cache real em memória |
+| Testes end-to-end | Vitest + supertest sobem o app real contra um Postgres real, inclusive com requisições concorrentes; rodam no CI |
 
 ---
 
@@ -72,11 +75,13 @@ O domínio é simples. **Administradores** criam hackatons. **Participantes** se
 
 ```
 src/
-├── main.ts                      # bootstrap: body parser off, interceptor global, CORS
-├── app.module.ts                # módulo raiz: importa infra e features, registra o pipe Zod
+├── main.ts                      # bootstrap: body parser off, depois setupApp() e listen
+├── app.setup.ts                 # setupApp(): interceptor global e CORS (compartilhado com os testes e2e)
+├── app.module.ts                # módulo raiz: importa infra e features, registra o pipe Zod e o filter
 ├── common/                      # peças compartilhadas
 │   ├── decorators/              #   @ResponseMessage()
-│   └── interceptors/            #   ResponseInterceptor (envelope de resposta)
+│   ├── filters/                 #   AllExceptionsFilter (envelope de erro)
+│   └── interceptors/            #   ResponseInterceptor (envelope de sucesso)
 ├── lib/                         # infraestrutura (módulos @Global)
 │   ├── arcjet/                  #   Shield + rate limit como guard global
 │   ├── auth/                    #   instância do Better Auth e papéis (roles)
@@ -87,6 +92,9 @@ src/
     ├── user/                    #   entidade, service, controller
     └── hackaton/                #   entidades, schemas Zod, service, controller
 migrations/                      # SQL versionado (Better Auth, role, hackaton)
+test/                            # suíte end-to-end (*.e2e-spec.ts) e seus helpers
+.husky/pre-push                  # git hook: lint, testes unitários e build antes de todo push
+.github/workflows/ci.yml         # CI: lint, testes unitários, build e e2e em pull requests para a main
 ```
 
 Regra de organização: **infra em `lib/`, feature em `module/<nome>/`, o que é transversal em `common/`**. Cada integração de infra tem o seu módulo.
@@ -105,7 +113,11 @@ flowchart LR
   R --> DB[("PostgreSQL")]
   H --> I["ResponseInterceptor<br/>{ statusCode, message, data }"]
   I --> C
+  G & P & H & S -. "erro" .-> F["AllExceptionsFilter<br/>{ statusCode, message, data }"]
+  F --> C
 ```
+
+Um sucesso sai pelo `ResponseInterceptor`; um erro lançado por um guard, pelo pipe, pelo controller ou pelo service sai pelo `AllExceptionsFilter`. Os dois produzem o mesmo envelope.
 
 As rotas `/api/auth/*` (cadastro, login, sessão) são atendidas pelo próprio Better Auth e mantêm o formato de resposta dele.
 
@@ -150,9 +162,70 @@ erDiagram
 | **Zod com `StandardSchemaValidationPipe`** | Schema é a fonte da verdade e do tipo (`z.output`). Sem classes de DTO. | Padrão ainda novo no Nest. |
 | **Cache no service**, não no `CacheInterceptor` | O interceptor usa a URL como chave e não invalida nas escritas. | Mais código, mas com invalidação explícita. |
 | **Leituras de decisão vão direto ao banco** (`join`, `update`) | Cache velho nunca decide uma regra: um hackaton recém-desativado não aceita inscrição. | Uma leitura a mais nessas rotas. |
+| **`join` em uma transação com lock de linha** (`FOR SHARE`) | A checagem "está ativo?" e o insert não podem ser separados por uma mudança concorrente. Veja [ACID e transações](#acid-e-transações). | Uma pequena espera quando um admin edita o mesmo hackaton naquele instante. |
+| **Um envelope só para sucessos e erros** | O cliente interpreta um único formato. Erros inesperados nunca vazam SQL nem stack trace: o cliente recebe `Internal server error` e os detalhes vão para o log. | `/api/auth/*` mantém o formato do Better Auth. |
+| **Checagem de origem do Better Auth definida explicitamente** (`disableOriginCheck: false`) | Sem definir, o Better Auth desliga a checagem quando `NODE_ENV=test`, e teste e produção se comportariam de formas diferentes. Descoberto ao escrever a suíte e2e. | Nenhum: é o padrão de produção. |
 | **Uma lista de origens para CORS e CSRF** | `CORS_ALLOWED_ORIGIN` alimenta o `main.ts` e o `trustedOrigins`, então os dois não divergem. | O CORS embutido do pacote foi desligado (ele não inclui `PATCH`). |
 | **Regra de datas só na aplicação**, não em `CHECK` | "Data futura" depende do relógio e ficaria incoerente no banco. | Só vale na hora da escrita. |
 | **Papéis como enum do Postgres** | O banco recusa um papel inválido. | Novo papel exige migration. |
+
+---
+
+## ACID e transações
+
+Um banco relacional como o Postgres dá quatro garantias a uma **transação**: um grupo de comandos que tem sucesso ou falha como uma unidade só. Este projeto se apoia nessas garantias em vez de reimplementá-las no código da aplicação.
+
+| Propriedade | Em uma frase | Como aparece neste projeto |
+|---|---|---|
+| **A**tomicidade | Tudo ou nada. | O `join` é uma transação (checagem + insert): se algo falha, nada é salvo. Apagar um hackaton remove as participações no mesmo comando (`ON DELETE CASCADE`). Um `join` duplicado recusado não deixa linha nenhuma. |
+| **C**onsistência | Os dados sempre obedecem às regras. | O próprio banco as impõe: chaves primárias, `UNIQUE` (e-mail; `hackatonId` + `userId`), `CHECK (endDate > startDate)`, chaves estrangeiras (`RESTRICT` / `CASCADE`), `NOT NULL` e o enum `user_role`. Uma query com bug ou um `UPDATE` manual não consegue quebrá-las. Regras que dependem do relógio ou do estado ("datas futuras", "só hackaton ativo") ficam na aplicação. |
+| **I**solamento | Transações concorrentes não enxergam o trabalho pela metade uma da outra. | O nível padrão do Postgres (`READ COMMITTED`) mais um lock explícito de linha onde importa. Veja o estudo de caso abaixo. |
+| **D**urabilidade | Depois do commit, sobrevive a uma queda. | O Postgres grava o write-ahead log antes de o commit retornar, e o diretório de dados é montado como `db-data/`, então recriar o container mantém os dados. |
+
+### Estudo de caso: o join atômico
+
+**O problema.** Um "checa e depois insere" em dois passos separados tem uma corrida:
+
+```
+Participante:  lê o hackaton                → isActive = true
+Admin:         desativa e faz commit        → isActive = false
+Participante:  insere a participação        ← entrou em um hackaton que já estava fechado
+```
+
+O `READ COMMITTED` não impede isso: cada comando só enxerga o que já tinha sido confirmado quando ele começou.
+
+**A solução.** A checagem e o insert rodam em uma transação, e a linha do hackaton fica travada no meio:
+
+```ts
+await this.dataSource.transaction(async (manager) => {
+  const hackaton = await manager.findOne(Hackaton, {
+    where: { id: hackatonId },
+    lock: { mode: 'pessimistic_read' }, // SELECT ... FOR SHARE
+  });
+  if (!hackaton) throw new NotFoundException(`Hackaton ${hackatonId} not found`);
+  if (!hackaton.isActive) throw new BadRequestException('This hackaton is not active');
+
+  return manager.save(manager.create(HackatonParticipant, { hackatonId, userId }));
+});
+```
+
+O `FOR SHARE` é um lock de leitura que faz quem escreve (`UPDATE` e `DELETE` naquela linha) esperar até a transação terminar, enquanto os outros leitores seguem. Assim só há duas ordens possíveis, e nenhuma "no meio":
+
+- a mudança do admin é confirmada primeiro: o `join` espera, depois enxerga `isActive = false` e é recusado com `400`;
+- o `join` é confirmado primeiro: a mudança do admin espera um instante e então é aplicada.
+
+Dois outros casos concorrentes também ficam cobertos:
+
+- **O mesmo usuário entrando várias vezes ao mesmo tempo** (um clique duplo): a constraint `UNIQUE (hackatonId, userId)` deixa um insert vencer e os demais recebem `409`. O Postgres aborta as transações perdedoras, então elas não salvam nada.
+- **Usuários diferentes entrando ao mesmo tempo**: locks `FOR SHARE` não conflitam entre si, então ninguém espera ninguém.
+
+**Como é testado.** A suíte e2e mantém aberta, em uma segunda conexão, uma transação que faz `isActive = false`, dispara o `join` e verifica que ele **não** responde até essa transação ser confirmada, e então responde `400`. Outro teste dispara 10 `join` simultâneos do mesmo usuário e espera exatamente um `201`. Remover a linha do `lock` faz o primeiro teste falhar, e é assim que sabemos que ele testa de verdade.
+
+### O que o ACID não cobre aqui
+
+- **O cache.** Ele vive em memória, fora da transação do banco. As escritas o invalidam *depois* do commit, então uma mudança feita por fora da API (ou uma queda entre o commit e a invalidação) pode ser servida desatualizada por até o TTL. É por isso que `join` e `update` leem o banco, nunca o cache.
+- **O Better Auth.** Ele usa o próprio pool de conexões do Postgres, então o cadastro não faz parte da mesma transação das escritas da aplicação.
+- **O `PATCH` é "a última escrita vence".** Ele lê, valida e escreve em comandos separados, então dois admins editando o mesmo hackaton ao mesmo tempo podem se sobrescrever. Um lock otimista (uma coluna de versão) resolveria; veja os [próximos passos](#limitações-e-próximos-passos).
 
 ---
 
@@ -190,7 +263,9 @@ Base: `http://localhost:3000`
 
 ### Formato de resposta
 
-Toda resposta de **sucesso** das rotas do Nest segue o envelope abaixo. A mensagem pode ser trocada por rota com `@ResponseMessage('...')`, e o padrão é `Success`.
+Toda resposta das rotas do Nest, **de sucesso ou de erro**, tem os mesmos três campos: `{ statusCode, message, data }`.
+
+Um sucesso (a mensagem pode ser trocada por rota com `@ResponseMessage('...')`, e o padrão é `Success`):
 
 ```json
 {
@@ -200,7 +275,23 @@ Toda resposta de **sucesso** das rotas do Nest segue o envelope abaixo. A mensag
 }
 ```
 
-Erros mantêm o corpo padrão do Nest (`{ message, error, statusCode }`).
+Um erro tem `data: null`:
+
+```json
+{ "statusCode": 404, "message": "Hackaton 7f3c… not found", "data": null }
+```
+
+Um erro de validação (`400`) vem como `Validation failed`, com cada problema listado em `data`:
+
+```json
+{
+  "statusCode": 400,
+  "message": "Validation failed",
+  "data": ["name: Invalid input: expected string, received undefined", "endDate: endDate must be a future date"]
+}
+```
+
+Erros inesperados (`500`) sempre respondem `Internal server error`: a causa real vai para o log, nunca para o cliente. As rotas `/api/auth/*` mantêm o formato do próprio Better Auth.
 
 ### Regras de negócio
 
@@ -209,6 +300,7 @@ Erros mantêm o corpo padrão do Nest (`{ message, error, statusCode }`).
 - No `PATCH`, as datas só são validadas quando enviadas: um hackaton em andamento ainda pode ser renomeado ou desativado.
 - Só `PARTICIPANT` entra em hackaton, e só em hackaton com `isActive = true`.
 - Cada usuário entra uma única vez em cada hackaton (garantido por `UNIQUE` no banco).
+- A inscrição é **atômica**: a checagem "existe e está ativo" e o insert acontecem em uma transação que trava a linha do hackaton. Veja [ACID e transações](#acid-e-transações).
 - O papel de um usuário **não pode ser definido pelo cliente**. Para criar um admin, promova direto no banco:
 
   ```sql
@@ -284,6 +376,7 @@ O app **falha na partida** com mensagem clara se `CORS_ALLOWED_ORIGIN` ou `CACHE
 | `npm run start:dev` | Sobe com hot reload |
 | `npm run build` e `npm run start:prod` | Compila e roda o build |
 | `npm test` | Testes unitários (Vitest) |
+| `npm run test:e2e` | Testes end-to-end (precisam de um banco dedicado; veja [Testes](#testes)) |
 | `npm run lint` | oxlint com checagem de tipos |
 | `npm run db:migrate` | Aplica as migrations |
 | `npm run db:migrate:down` | Desfaz a última migration |
@@ -293,7 +386,11 @@ O app **falha na partida** com mensagem clara se `CORS_ALLOWED_ORIGIN` ou `CACHE
 
 ## Testes
 
-Os testes unitários ficam **ao lado do código** (`*.spec.ts`) e rodam com `npm test`.
+Há duas camadas: **testes unitários** rápidos, que não precisam de nada rodando, e uma **suíte end-to-end** que conversa com um Postgres real.
+
+### Testes unitários
+
+Ficam **ao lado do código** (`*.spec.ts`) e rodam com `npm test`.
 
 | O que se testa | Como |
 |---|---|
@@ -302,8 +399,56 @@ Os testes unitários ficam **ao lado do código** (`*.spec.ts`) e rodam com `npm
 | Proteção das rotas | Lê os metadados de `@Roles` e `@AllowAnonymous` no controller |
 | Schemas Zod | Caso válido e inválidos, com datas **relativas a "agora"** para não apodrecerem |
 | Parsers de env | `CORS_ALLOWED_ORIGIN` e `CACHE_TTL_MS`, inclusive valores inválidos |
+| Exception filter | Todo tipo de exceção vira o envelope; um erro inesperado nunca vaza a mensagem |
+| Transação no `join` | A checagem e o insert usam o manager da transação, com o lock `FOR SHARE` |
+| Controllers | Delegação (o autor vem da sessão; o `join` usa o usuário da sessão, nunca o do body) e a mensagem do envelope de cada rota |
+| `setupApp` | Registra o interceptor; o CORS fica desligado quando não configurado, e usa as origens exatas com credenciais e `PATCH` quando configurado; uma lista inválida falha na partida |
+| Arcjet | As regras (Shield + 10 requisições por minuto), o modo em cada regra, e a leitura do `ARCJET_MODE` (padrão `DRY_RUN`, valores inválidos falham) |
+| Opções de segurança do auth | A checagem de origem (CSRF) está explicitamente ligada; as origens confiáveis são uma lista, nunca `*` |
 
-Além dos unitários, cada funcionalidade foi **verificada contra o app real**: o app sobe, os endpoints são chamados com `curl` contra o Postgres do Docker, com um admin e um participante temporários, que são apagados no fim. Esse roteiro não foi commitado como suíte e2e: o `vitest.config.e2e.ts` existe, mas ainda não há specs `*.e2e-spec.ts`. Veja [próximos passos](#limitações-e-próximos-passos).
+### Testes end-to-end
+
+Ficam em `test/*.e2e-spec.ts`. Sobem a **aplicação real** (todos os módulos, guards, pipes, filter e interceptor, pelo mesmo `setupApp()` que o `main.ts` usa) e a chamam por HTTP com o supertest, contra um **Postgres real**. Só o guard do Arcjet é substituído, porque ele precisa de um serviço externo e limita por IP.
+
+| Spec | O que cobre |
+|---|---|
+| `auth` | O cadastro nasce `PARTICIPANT`; um papel enviado pelo cliente é ignorado; login; o Better Auth mantém o formato dele; a checagem de origem (CSRF); acesso por papel em `/user` |
+| `hackaton` | Criar, ler, atualizar e apagar; quem pode o quê; cada regra de validação e de data; o envelope de erro; hit e invalidação do cache |
+| `hackaton-join` | Regras do join, lista de participantes, delete em cascata e **concorrência**: joins duplicados simultâneos, vários usuários ao mesmo tempo, e um join que espera a transação aberta de um admin |
+| `cors` | Preflight de uma origem permitida (`PATCH` incluído), uma origem recusada, headers em uma resposta normal |
+
+Para rodar localmente é preciso um **banco dedicado e já migrado**:
+
+```bash
+docker compose up -d database
+docker compose exec database psql -U username -d postgres -c 'CREATE DATABASE "jsm-hackaton-e2e"'
+
+export DATABASE_URL=postgresql://username:password@localhost:5432/jsm-hackaton-e2e
+npm run db:migrate     # um DATABASE_URL exportado vale mais que o .env
+npm run test:e2e
+```
+
+Travas de segurança: a suíte **exige** o `DATABASE_URL` (ele nunca é lido do `.env`) e **recusa** qualquer banco cujo nome não contenha `e2e` ou `test`, então ela não consegue tocar nos seus dados de desenvolvimento. Cada arquivo remove o que criou (usuários com e-mails `e2e-…@test.dev` e os hackatons deles). Os arquivos rodam um depois do outro, porque compartilham o banco.
+
+### CI
+
+Um workflow do GitHub Actions (`.github/workflows/ci.yml`) roda em **todo pull request para a `main`**, com dois jobs em paralelo:
+
+| Job (nome do check) | Etapas |
+|---|---|
+| **Lint, test and build** | `npm ci` → lint → testes unitários → build |
+| **End-to-end tests** | Um service container `postgres:18` descartável (banco `hackaton_e2e`) → `npm ci` → `npm run db:migrate` → `npm run test:e2e` |
+
+Um novo push no mesmo PR cancela a execução em andamento. Para virar um bloqueio de verdade, exija **os dois** checks na proteção de branch (ou ruleset) da `main`, para que um PR com falha não possa ser mesclado.
+
+### Git hook (Husky)
+
+Um hook `pre-push` (`.husky/pre-push`) roda as mesmas checagens do primeiro job do CI **antes de todo `git push`** e cancela o push se alguma falhar: `npm run lint` → `npm test` (testes unitários) → `npm run build`. A suíte e2e fica só no CI, porque precisa de um banco. Uma branch quebrada é pega na sua máquina em segundos, e o CI continua como rede de segurança.
+
+- Ele é ativado pelo `npm install` (o script `prepare` roda o `husky`). Para ativar à mão: `npm run prepare`.
+- O Git roda hooks sem a configuração do seu shell, então o hook carrega o nvm e usa a versão do Node do `.nvmrc` (Node 24).
+- Para pular uma vez: `git push --no-verify`. O CI ainda verifica o pull request.
+- O CI define `HUSKY=0`, então não instala o hook.
 
 ---
 
@@ -329,7 +474,7 @@ Este projeto foi construído em **pair programming com o Claude Code** (agente d
 | Skills (`.claude/skills`, `skills-lock.json`) | `architect`, `better-auth-best-practices` e `create-auth`: roteiros reutilizáveis para decisões e integrações |
 | **Git somente leitura para o agente** | O agente nunca faz `commit`, `push` ou `checkout`. Só redige a mensagem. A pessoa escreve no git. |
 | Subagentes de leitura | Páginas de documentação são lidas por um subagente que devolve só o resumo, mantendo o contexto principal enxuto |
-| Verificação obrigatória | Nada é dado como pronto sem `tsc`, lint, testes e uma chamada real à API |
+| Verificação obrigatória | Nada é dado como pronto sem `tsc`, lint, testes unitários e a suíte e2e (uma chamada real à API) |
 | Permissões | O sistema de permissões barrou, por exemplo, o apagamento de arquivos em um repositório sem commits (irreversível) |
 
 ### Onde a pessoa corrigiu o rumo
@@ -346,6 +491,7 @@ Este projeto foi construído em **pair programming com o Claude Code** (agente d
 | Parser de CORS aceitava `localhost:5173` e produzia a origem `"null"` | Um teste unitário escrito para o caso falhou |
 | O CORS embutido do pacote não inclui `PATCH`, quebrando o preflight do `PATCH /hackaton/:id` | Leitura do código do pacote antes de integrar |
 | Testes de datas apodreceriam com o tempo | Revisão: os specs passaram a usar datas relativas |
+| A checagem de origem (CSRF) do Better Auth fica **desligada em silêncio com `NODE_ENV=test`**, então teste e produção se comportariam de forma diferente | Ao escrever o teste e2e dela: esperava `403`, veio `401`. A opção agora é definida explicitamente. |
 | Rate limit de 10 por minuto devolvendo `403 Forbidden resource` nos testes | Teste real contra o app; os testes passaram a rodar com `DRY_RUN` |
 
 ### Lições
@@ -353,6 +499,7 @@ Este projeto foi construído em **pair programming com o Claude Code** (agente d
 - **Contexto vale mais que prompt.** `AGENTS.md`, convenções e skills fizeram mais diferença do que reescrever pedidos.
 - **LLM erra em detalhes pequenos** (versão de API, tipo de uma env, um caminho de arquivo). O que segura isso é **verificar de verdade**, e não confiar no texto.
 - **Pedidos curtos e decisões explícitas** funcionam melhor: quando há escolha de design, o agente recomenda e registra o trade-off, e a pessoa confirma.
+- **Um teste só vale se puder falhar.** Depois de escrever o teste de concorrência do `join`, o agente removeu o lock de propósito, viu o teste falhar e o recolocou.
 - **O humano continua responsável**: decidir o que construir, revisar o diff e fazer o commit.
 
 > Este README também foi redigido com apoio do LLM a partir do código do repositório. Revise antes de publicar.
@@ -363,15 +510,13 @@ Este projeto foi construído em **pair programming com o Claude Code** (agente d
 
 É um projeto de estudo. Para ir além:
 
-- [ ] **Suíte e2e** versionada (a configuração já existe), em vez do roteiro manual com `curl`
 - [ ] **Cache compartilhado** (Redis) para rodar em mais de uma instância; o store atual é por processo
 - [ ] **Migrations pelo TypeORM** (ou gerar as migrations a partir das entidades), para unificar o fluxo
+- [ ] **Lock otimista** (uma coluna de versão) para que dois `PATCH` concorrentes não se sobrescrevam
 - [ ] **Paginação** em `GET /hackaton` e `GET /user/all`
-- [ ] **Erros no mesmo envelope** das respostas de sucesso (exception filter)
 - [ ] **Verificação de e-mail** e recuperação de senha no Better Auth
 - [ ] **Gestão de papéis por API** (hoje, promover um admin é um `UPDATE` no banco)
-- [ ] **Inscrição atômica** (hoje `join` checa e insere em duas etapas; a constraint `UNIQUE` ainda garante a integridade)
-- [ ] **CI** (lint, testes e build a cada push) e **Dockerfile** da API
+- [ ] **Dockerfile** da API e uma etapa de deploy no CI (hoje ele faz lint, testes, build e roda a suíte e2e)
 - [ ] **Observabilidade**: logs estruturados, métricas e tracing
 - [ ] **Rate limit** mais folgado em desenvolvimento (hoje são 10 por minuto por IP)
 
@@ -385,6 +530,9 @@ Este projeto foi construído em **pair programming com o Claude Code** (agente d
 | `403 Forbidden resource` em tudo, de repente | É o rate limit do Arcjet (10 por minuto por IP). Espere um minuto ou use `ARCJET_MODE=DRY_RUN`. |
 | `403 Insufficient permissions` | A rota exige `ADMIN` (ou `PARTICIPANT`) e o seu usuário tem outro papel. |
 | `select * from user` devolve `username` | `user` sem aspas é palavra reservada do Postgres. Use `select * from "user"`. |
+| `npm run test:e2e` diz que precisa do `DATABASE_URL`, ou recusa um banco | Aponte o `DATABASE_URL` para um banco dedicado e já migrado, cujo nome contenha `e2e` ou `test` (veja [Testes](#testes)). Ele nunca é lido do `.env`. |
+| `service "database" is not running` ou `ECONNREFUSED` na porta 5432 | O container do Postgres está parado. Rode `docker compose up -d database`: os dados ficam em `db-data/`. |
+| O hook `pre-push` falha com `npm: command not found` ou usa o Node errado | O Git roda hooks sem a configuração do seu shell. O hook carrega o nvm de `$NVM_DIR` (padrão `~/.nvm`); confirme que a versão do `.nvmrc` está instalada (`nvm install`). |
 | `npm install` falha com `ERESOLVE` | Use `npm install --legacy-peer-deps` (ver o passo 1 acima). |
 | O front-end recebe erro de CORS | Confira `CORS_ALLOWED_ORIGIN` (origem exata, com esquema e porta) e reinicie o app. |
 | A API devolve um hackaton antigo logo depois de eu mudar o banco à mão | É o cache (TTL de 1 min). Edite pela API, que invalida na hora, ou espere o TTL. |

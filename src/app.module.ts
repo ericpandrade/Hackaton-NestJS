@@ -1,9 +1,10 @@
 import { Module, StandardSchemaValidationPipe } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { APP_PIPE } from '@nestjs/core';
+import { APP_FILTER, APP_PIPE } from '@nestjs/core';
 import { AuthModule } from '@thallesp/nestjs-better-auth';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
+import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
 import { ArcjetConfigModule } from './lib/arcjet/arcjet.module.js';
 import { auth } from './lib/auth/auth.js';
 import { AppCacheModule } from './lib/cache/cache.module.js';
@@ -27,6 +28,8 @@ import { UserModule } from './module/user/user.module.js';
     AppService,
     // Validates any @Body/@Param/@Query that declares a schema, e.g. @Body({ schema }).
     { provide: APP_PIPE, useClass: StandardSchemaValidationPipe },
+    // Every error leaves in the same { statusCode, message, data } envelope as a success.
+    { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],
 })
 export class AppModule {}

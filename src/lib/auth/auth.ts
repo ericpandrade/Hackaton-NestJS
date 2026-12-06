@@ -14,6 +14,11 @@ export const auth = betterAuth({
   // Front-ends allowed to call the auth endpoints from a browser (CSRF origin check).
   // Same list as the CORS config in main.ts.
   trustedOrigins: parseCorsOrigins(process.env.CORS_ALLOWED_ORIGIN),
+  advanced: {
+    // Explicit on purpose. Left unset, Better Auth switches this check off whenever
+    // NODE_ENV=test, so the CSRF protection would silently differ between test and production.
+    disableOriginCheck: false,
+  },
   user: {
     additionalFields: {
       role: {

@@ -1,0 +1,100 @@
+name: CI
+
+# Runs on every pull request into main. Make both checks ("Lint, test and build" and
+# "End-to-end tests") required in the repository's branch protection (or ruleset), so a
+# failing PR cannot be merged. The two jobs run in parallel.
+on:
+  pull_request:
+    branches: [main]
+
+# Only the latest run per pull request matters: a new push cancels the one in progress.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # `npm ci` runs the "prepare" script, which would install the Husky git hook. A CI run
+  # has nothing to push, so skip it.
+  HUSKY: 0
+
+jobs:
+  ci:
+    name: Lint, test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # --legacy-peer-deps: @arcjet/nest declares Nest ^10 || ^11 and the project uses Nest 12.
+      # `npm ci` installs exactly what package-lock.json says and fails if it is out of sync.
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Lint
+        run: npm run lint
+
+      # Unit tests only: they mock the database and the cache, so no Postgres service is needed.
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+  e2e:
+    name: End-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # A throwaway Postgres for this run. The database name has to contain "e2e" or "test":
+    # the suite refuses to run against anything else (see test/setup-env.ts).
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: username
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: hackaton_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U username -d hackaton_e2e"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Read by the migrations and by the e2e suite. The suite never reads it from a .env file.
+      DATABASE_URL: postgresql://username:password@localhost:5432/hackaton_e2e
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      # Same SQL migrations as production, so the tests run against the real schema.
+      - name: Apply the migrations
+        run: npm run db:migrate
+
+      # Boots the real app (all modules, guards, pipes, filter and interceptor) and calls it over
+      # HTTP. Only Arcjet's guard is replaced: it needs an external service and a real key.
+      - name: End-to-end tests
+        run: npm run test:e2e
