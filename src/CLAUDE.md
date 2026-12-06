@@ -1,6 +1,6 @@
 # hackaton-nestjs Backend
 
-NestJS 11 project. Express adapter.
+NestJS 12 project. Express adapter.
 
 ## Role
 
